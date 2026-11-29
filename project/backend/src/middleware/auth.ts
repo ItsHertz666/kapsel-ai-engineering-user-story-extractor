@@ -1,4 +1,5 @@
 import { parseCookies, SESSION_COOKIE_NAME } from '../utils/auth';
+import { CSRF_HEADER_NAME, verifyCsrfTokenHash } from '../utils/csrf';
 import { validateSession, type SessionContext } from '../services/auth';
 
 export type { SessionContext };
@@ -8,6 +9,10 @@ export type AuthResult =
 	| { success: false; status: 401; error: string };
 
 export type RoleCheckResult =
+	| { success: true }
+	| { success: false; status: 403; error: string };
+
+export type CsrfCheckResult =
 	| { success: true }
 	| { success: false; status: 403; error: string };
 
@@ -59,5 +64,26 @@ export function requireRole(context: SessionContext, requiredRole: 'admin'): Rol
 	if (context.user.role !== requiredRole) {
 		return { success: false, status: 403, error: 'Forbidden: insufficient privileges' };
 	}
+	return { success: true };
+}
+
+/**
+ * Validate the X-CSRF-Token header against the session's stored SHA-256 CSRF hash.
+ * Fails closed when header is missing, stored hash is null/missing/malformed, or hashes do not match.
+ */
+export function requireCsrf(req: Request, context: SessionContext): CsrfCheckResult {
+	const providedToken = req.headers.get(CSRF_HEADER_NAME);
+	if (!providedToken || providedToken.trim().length === 0) {
+		return { success: false, status: 403, error: 'Forbidden: missing CSRF token' };
+	}
+
+	if (!context.csrfTokenHash) {
+		return { success: false, status: 403, error: 'Forbidden: invalid session CSRF state' };
+	}
+
+	if (!verifyCsrfTokenHash(providedToken, context.csrfTokenHash)) {
+		return { success: false, status: 403, error: 'Forbidden: invalid CSRF token' };
+	}
+
 	return { success: true };
 }

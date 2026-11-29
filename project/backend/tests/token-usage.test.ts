@@ -6,9 +6,12 @@ import {
 	acceptanceCriteria,
 	extractionRuns,
 	extractionAttempts,
-	users
+	users,
+	sessions
 } from '../src/db/schema';
 import { handleRequest } from '../src/index';
+import { createSession } from '../src/services/auth';
+import { buildSessionCookie } from '../src/utils/auth';
 import {
 	calculateAttemptCost,
 	getModelPricingTier,
@@ -20,6 +23,7 @@ import { eq, and, desc } from 'drizzle-orm';
 describe('Token Usage Tracking & Extraction Runs Architecture', () => {
 	let testTranscriptId: number;
 	let testUserId: string;
+	let authCookie: string;
 
 	beforeAll(async () => {
 		const [u] = await db
@@ -32,6 +36,9 @@ describe('Token Usage Tracking & Extraction Runs Architecture', () => {
 			})
 			.returning({ id: users.id });
 		testUserId = u.id;
+
+		const { rawToken } = await createSession(testUserId);
+		authCookie = buildSessionCookie(rawToken);
 
 		const [t] = await db
 			.insert(transcripts)
@@ -50,6 +57,7 @@ describe('Token Usage Tracking & Extraction Runs Architecture', () => {
 			await db.delete(transcripts).where(eq(transcripts.id, testTranscriptId));
 		}
 		if (testUserId) {
+			await db.delete(sessions).where(eq(sessions.userId, testUserId));
 			await db.delete(users).where(eq(users.id, testUserId));
 		}
 	});
@@ -170,7 +178,9 @@ describe('Token Usage Tracking & Extraction Runs Architecture', () => {
 			expect(attempt2!.attemptNumber).toBe(2);
 
 			// 4. Verify cascade fetch through Drizzle relations via GET /api/transcripts/:id
-			const req = new Request(`http://localhost:3000/api/transcripts/${testTranscriptId}`);
+			const req = new Request(`http://localhost:3000/api/transcripts/${testTranscriptId}`, {
+				headers: { Cookie: authCookie }
+			});
 			const res = await handleRequest(req);
 			expect(res.status).toBe(200);
 
@@ -218,7 +228,9 @@ describe('Token Usage Tracking & Extraction Runs Architecture', () => {
 				errorMessage: null
 			});
 
-			const req = new Request(`http://localhost:3000/api/transcripts/${testTranscriptId}`);
+			const req = new Request(`http://localhost:3000/api/transcripts/${testTranscriptId}`, {
+				headers: { Cookie: authCookie }
+			});
 			const res = await handleRequest(req);
 			const data = (await res.json()) as any;
 

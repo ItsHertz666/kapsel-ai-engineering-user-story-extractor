@@ -1,4 +1,4 @@
-import { eq, desc } from 'drizzle-orm';
+import { eq, desc, and, sql } from 'drizzle-orm';
 import { db } from './db';
 import {
 	transcripts,
@@ -9,7 +9,11 @@ import {
 	extractionAttempts,
 	users
 } from './db/schema';
-import { processTranscript } from './services/extractor';
+import {
+	processTranscript,
+	type ProcessTranscriptOptions,
+	type ProcessTranscriptResult
+} from './services/extractor';
 import {
 	hashPassword,
 	defaultPasswordVerifier,
@@ -22,29 +26,35 @@ import {
 	SESSION_COOKIE_NAME,
 	DUMMY_ARGON2ID_HASH
 } from './utils/auth';
+import {
+	getCsrfMasterKey,
+	deriveRawCsrfToken,
+	verifyCsrfTokenHash
+} from './utils/csrf';
 import { createSession, revokeSessionByRawToken } from './services/auth';
-import { authenticateRequest } from './middleware/auth';
-import { isOriginAllowed, checkRateLimit } from './utils/security';
+import {
+	authenticateRequest,
+	requireAuth,
+	requireCsrf,
+	type SessionContext
+} from './middleware/auth';
+import { checkTranscriptOwnership } from './middleware/ownership';
+import { isOriginAllowed, buildCorsHeaders, checkRateLimit } from './utils/security';
 
 const port = Number(Bun.env.PORT) || 3000;
-
-export const corsHeaders: Record<string, string> = {
-	'Access-Control-Allow-Origin': '*',
-	'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-	'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-CSRF-Token',
-	'Access-Control-Allow-Credentials': 'true'
-};
+const MAX_TRANSCRIPTS_PAGE_LIMIT = 100;
 
 export function jsonResponse(
 	data: unknown,
 	status = 200,
-	customHeaders?: Record<string, string>
+	customHeaders?: Record<string, string>,
+	origin: string | null = null
 ): Response {
 	return new Response(JSON.stringify(data), {
 		status,
 		headers: {
 			'Content-Type': 'application/json',
-			...corsHeaders,
+			...buildCorsHeaders(origin),
 			...(customHeaders || {})
 		}
 	});
@@ -64,18 +74,64 @@ export const VALID_STATUS_TRANSITIONS: Record<string, string[]> = {
 
 export interface RequestContextOptions {
 	passwordVerifier?: PasswordVerifier;
+	transcriptProcessor?: (
+		transcriptId: number,
+		options?: ProcessTranscriptOptions
+	) => Promise<ProcessTranscriptResult>;
+}
+
+function findUnknownKeys(
+	obj: Record<string, unknown>,
+	allowedKeys: ReadonlySet<string>
+): string[] {
+	return Object.keys(obj).filter((k) => !allowedKeys.has(k));
+}
+
+async function requireAuthenticatedMutation(
+	req: Request
+): Promise<
+	| { success: true; context: SessionContext }
+	| { success: false; status: 401 | 403; error: string }
+> {
+	const auth = await requireAuth(req);
+	if (!auth.success) {
+		return auth;
+	}
+
+	const origin = req.headers.get('origin');
+	if (!isOriginAllowed(origin)) {
+		return { success: false, status: 403, error: 'Forbidden: origin not allowed or missing' };
+	}
+
+	const csrf = requireCsrf(req, auth.context);
+	if (!csrf.success) {
+		return csrf;
+	}
+
+	return { success: true, context: auth.context };
 }
 
 export async function handleRequest(req: Request, options: RequestContextOptions = {}): Promise<Response> {
 	const passwordVerifier = options.passwordVerifier || defaultPasswordVerifier;
+	const transcriptProcessor = options.transcriptProcessor || processTranscript;
 	const url = new URL(req.url);
 	const { pathname } = url;
+	const requestOrigin = req.headers.get('origin');
+
+	const respond = (
+		data: unknown,
+		status = 200,
+		customHeaders?: Record<string, string>
+	): Response => jsonResponse(data, status, customHeaders, requestOrigin);
 
 	// Handle CORS Preflight
 	if (req.method === 'OPTIONS') {
+		if (!isOriginAllowed(requestOrigin)) {
+			return respond({ error: 'Forbidden: origin not allowed or missing' }, 403);
+		}
 		return new Response(null, {
 			status: 204,
-			headers: corsHeaders
+			headers: buildCorsHeaders(requestOrigin)
 		});
 	}
 
@@ -87,25 +143,25 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 	if (req.method === 'POST' && pathname === '/api/auth/register') {
 		const origin = req.headers.get('origin');
 		if (!isOriginAllowed(origin)) {
-			return jsonResponse({ error: 'Forbidden: origin not allowed or missing' }, 403);
+			return respond({ error: 'Forbidden: origin not allowed or missing' }, 403);
 		}
 
 		// Rate limiting: max 10 registrations per minute per IP
 		const clientIp = req.headers.get('x-forwarded-for') || 'local';
 		const rateCheck = checkRateLimit(`register:${clientIp}`, { maxRequests: 10, windowMs: 60 * 1000 });
 		if (!rateCheck.allowed) {
-			return jsonResponse({ error: 'Too many registration requests. Please try again later.' }, 429);
+			return respond({ error: 'Too many registration requests. Please try again later.' }, 429);
 		}
 
 		let body: Record<string, unknown>;
 		try {
 			body = (await req.json()) as Record<string, unknown>;
 		} catch {
-			return jsonResponse({ error: 'Invalid JSON body' }, 400);
+			return respond({ error: 'Invalid JSON body' }, 400);
 		}
 
 		if (!body || typeof body !== 'object' || Array.isArray(body)) {
-			return jsonResponse({ error: 'Request body must be an object' }, 400);
+			return respond({ error: 'Request body must be an object' }, 400);
 		}
 
 		// Strict field validation: allow only 'email' and 'password'
@@ -113,7 +169,7 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 		const bodyKeys = Object.keys(body);
 		const unknownKeys = bodyKeys.filter((k) => !allowedKeys.has(k));
 		if (unknownKeys.length > 0) {
-			return jsonResponse(
+			return respond(
 				{ error: `Prohibited or unknown field(s) in registration request: ${unknownKeys.join(', ')}` },
 				400
 			);
@@ -121,11 +177,11 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 
 		const { email, password } = body;
 		if (!isValidEmail(email)) {
-			return jsonResponse({ error: 'Invalid email address' }, 400);
+			return respond({ error: 'Invalid email address' }, 400);
 		}
 
 		if (!isValidPassword(password)) {
-			return jsonResponse({ error: 'Password must be between 8 and 128 characters' }, 400);
+			return respond({ error: 'Password must be between 8 and 128 characters' }, 400);
 		}
 
 		// Check duplicate email
@@ -136,7 +192,7 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 			.limit(1);
 
 		if (existingUser.length > 0) {
-			return jsonResponse({ error: 'An account with this email already exists' }, 409);
+			return respond({ error: 'An account with this email already exists' }, 409);
 		}
 
 		try {
@@ -157,10 +213,10 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 					createdAt: users.createdAt
 				});
 
-			return jsonResponse(newUser, 201);
+			return respond(newUser, 201);
 		} catch (error) {
 			console.error('Registration database error:', error);
-			return jsonResponse({ error: 'Failed to register account' }, 500);
+			return respond({ error: 'Failed to register account' }, 500);
 		}
 	}
 
@@ -168,26 +224,26 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 	if (req.method === 'POST' && pathname === '/api/auth/login') {
 		const origin = req.headers.get('origin');
 		if (!isOriginAllowed(origin)) {
-			return jsonResponse({ error: 'Forbidden: origin not allowed or missing' }, 403);
+			return respond({ error: 'Forbidden: origin not allowed or missing' }, 403);
 		}
 
 		// Rate limiting: max 15 login attempts per minute per IP
 		const clientIp = req.headers.get('x-forwarded-for') || 'local';
 		const rateCheck = checkRateLimit(`login:${clientIp}`, { maxRequests: 15, windowMs: 60 * 1000 });
 		if (!rateCheck.allowed) {
-			return jsonResponse({ error: 'Too many login attempts. Please try again later.' }, 429);
+			return respond({ error: 'Too many login attempts. Please try again later.' }, 429);
 		}
 
 		let body: Record<string, unknown>;
 		try {
 			body = (await req.json()) as Record<string, unknown>;
 		} catch {
-			return jsonResponse({ error: 'Invalid JSON body' }, 400);
+			return respond({ error: 'Invalid JSON body' }, 400);
 		}
 
 		const { email, password } = body;
 		if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
-			return jsonResponse({ error: 'Email and password are required' }, 400);
+			return respond({ error: 'Email and password are required' }, 400);
 		}
 
 		// Look up user
@@ -200,7 +256,7 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 		// If user does not exist, verify against pre-computed dummy hash to equalize timing
 		if (matchingUsers.length === 0) {
 			await passwordVerifier(password, DUMMY_ARGON2ID_HASH);
-			return jsonResponse({ error: 'Invalid email or password' }, 401);
+			return respond({ error: 'Invalid email or password' }, 401);
 		}
 
 		const foundUser = matchingUsers[0];
@@ -211,7 +267,7 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 		// Reject if password is invalid OR if account is inactive
 		// Returning the identical generic error to prevent enumeration of account status
 		if (!isPasswordValid || !foundUser.isActive) {
-			return jsonResponse({ error: 'Invalid email or password' }, 401);
+			return respond({ error: 'Invalid email or password' }, 401);
 		}
 
 		try {
@@ -219,7 +275,7 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 			const { rawToken } = await createSession(foundUser.id);
 			const cookieHeader = buildSessionCookie(rawToken);
 
-			return jsonResponse(
+			return respond(
 				{
 					user: {
 						id: foundUser.id,
@@ -234,22 +290,33 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 			);
 		} catch (error) {
 			console.error('Login session creation error:', error);
-			return jsonResponse({ error: 'Failed to process login' }, 500);
+			return respond({ error: 'Failed to process login' }, 500);
 		}
 	}
 
 	// POST /api/auth/logout
 	if (req.method === 'POST' && pathname === '/api/auth/logout') {
+		if (!isOriginAllowed(requestOrigin)) {
+			return respond({ error: 'Forbidden: origin not allowed or missing' }, 403);
+		}
+
 		const cookieHeader = req.headers.get('cookie');
 		const cookies = parseCookies(cookieHeader);
 		const rawToken = cookies[SESSION_COOKIE_NAME];
 
 		if (rawToken) {
-			await revokeSessionByRawToken(rawToken);
+			const auth = await requireAuth(req);
+			if (auth.success) {
+				const csrf = requireCsrf(req, auth.context);
+				if (!csrf.success) {
+					return respond({ error: csrf.error }, csrf.status);
+				}
+				await revokeSessionByRawToken(rawToken);
+			}
 		}
 
 		const clearCookie = buildClearSessionCookie();
-		return jsonResponse({ message: 'Logged out successfully' }, 200, {
+		return respond({ message: 'Logged out successfully' }, 200, {
 			'Set-Cookie': clearCookie
 		});
 	}
@@ -258,29 +325,195 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 	if (req.method === 'GET' && pathname === '/api/auth/me') {
 		const auth = await authenticateRequest(req);
 		if (!auth.success) {
-			return jsonResponse({ error: auth.error }, auth.status);
+			return respond({ error: auth.error }, auth.status);
 		}
 
-		return jsonResponse({ user: auth.context.user }, 200);
+		return respond({ user: auth.context.user }, 200, {
+			'Cache-Control': 'private, no-store'
+		});
+	}
+
+	// GET /api/csrf-token
+	if (req.method === 'GET' && pathname === '/api/csrf-token') {
+		const auth = await requireAuth(req);
+		if (!auth.success) {
+			return respond({ error: auth.error }, auth.status);
+		}
+
+		if (!auth.context.csrfTokenHash) {
+			return respond({ error: 'Forbidden: invalid session CSRF state' }, 403);
+		}
+
+		try {
+			const rawCsrfToken = deriveRawCsrfToken(
+				auth.context.sessionId,
+				auth.context.sessionTokenHash
+			);
+
+			if (!verifyCsrfTokenHash(rawCsrfToken, auth.context.csrfTokenHash)) {
+				return respond(
+					{ error: 'Forbidden: CSRF token verification failed; please reauthenticate' },
+					403
+				);
+			}
+
+			return respond({ csrf_token: rawCsrfToken }, 200, {
+				'Cache-Control': 'private, no-store'
+			});
+		} catch (error) {
+			console.error('CSRF token derivation error:', error);
+			return respond({ error: 'CSRF service unavailable' }, 500);
+		}
+	}
+
+	// GET /api/transcripts (paginated, ownership-scoped listing)
+	if (req.method === 'GET' && pathname === '/api/transcripts') {
+		const auth = await requireAuth(req);
+		if (!auth.success) {
+			return respond({ error: auth.error }, auth.status);
+		}
+
+		// Reject unexpected or ownership-override query parameters (e.g. user_id, userId, owner_id)
+		const allowedParams = new Set(['page', 'limit']);
+		const unknownParams: string[] = [];
+		for (const key of url.searchParams.keys()) {
+			if (!allowedParams.has(key)) {
+				unknownParams.push(key);
+			}
+		}
+		if (unknownParams.length > 0) {
+			return respond(
+				{ error: `Prohibited or unknown query parameter(s): ${unknownParams.join(', ')}` },
+				400
+			);
+		}
+
+		const rawPage = url.searchParams.get('page');
+		const rawLimit = url.searchParams.get('limit');
+
+		let page = 1;
+		if (rawPage !== null) {
+			if (!/^\d+$/.test(rawPage) || Number(rawPage) < 1) {
+				return respond({ error: 'page must be a positive integer' }, 400);
+			}
+			page = Number(rawPage);
+		}
+
+		let limit = 20;
+		if (rawLimit !== null) {
+			if (
+				!/^\d+$/.test(rawLimit) ||
+				Number(rawLimit) < 1 ||
+				Number(rawLimit) > MAX_TRANSCRIPTS_PAGE_LIMIT
+			) {
+				return respond(
+					{ error: `limit must be an integer between 1 and ${MAX_TRANSCRIPTS_PAGE_LIMIT}` },
+					400
+				);
+			}
+			limit = Number(rawLimit);
+		}
+
+		try {
+			const ownerFilter = eq(transcripts.userId, auth.context.user.id);
+			const [countRow] = await db
+				.select({ total: sql<number>`COUNT(*)::int` })
+				.from(transcripts)
+				.where(ownerFilter);
+
+			const total = Number(countRow?.total ?? 0);
+			const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+			const offset = (page - 1) * limit;
+
+			// Single query with correlated count subquery (zero N+1, excludes raw_text and internal errors)
+			const rows = await db
+				.select({
+					id: transcripts.id,
+					originalFilename: transcripts.originalFilename,
+					status: transcripts.status,
+					createdAt: transcripts.createdAt,
+					updatedAt: transcripts.updatedAt,
+					userStoryCount: sql<number>`(SELECT COUNT(*)::int FROM "user_stories" WHERE "user_stories"."transcript_id" = "transcripts"."id")`
+				})
+				.from(transcripts)
+				.where(ownerFilter)
+				.orderBy(desc(transcripts.createdAt), desc(transcripts.id))
+				.limit(limit)
+				.offset(offset);
+
+			const items = rows.map((row) => ({
+				id: row.id,
+				original_filename: row.originalFilename,
+				status: row.status,
+				user_story_count: Number(row.userStoryCount ?? 0),
+				created_at: row.createdAt,
+				updated_at: row.updatedAt
+			}));
+
+			return respond(
+				{
+					items,
+					pagination: {
+						page,
+						limit,
+						total,
+						totalPages
+					}
+				},
+				200,
+				{ 'Cache-Control': 'private, no-store' }
+			);
+		} catch (error) {
+			console.error('Database error on GET /api/transcripts:', error);
+			return respond({ error: 'Failed to list transcripts' }, 500);
+		}
 	}
 
 	// POST /api/transcripts
 	if (req.method === 'POST' && pathname === '/api/transcripts') {
-		let body: { raw_text?: unknown; original_filename?: unknown };
+		const guard = await requireAuthenticatedMutation(req);
+		if (!guard.success) {
+			return respond({ error: guard.error }, guard.status);
+		}
+		const auth = guard;
+
+		let body: Record<string, unknown>;
 		try {
-			body = (await req.json()) as { raw_text?: unknown; original_filename?: unknown };
+			body = (await req.json()) as Record<string, unknown>;
 		} catch {
-			return jsonResponse({ error: 'Invalid JSON body' }, 400);
+			return respond({ error: 'Invalid JSON body' }, 400);
 		}
 
-		if (!body || typeof body.raw_text !== 'string' || body.raw_text.trim() === '') {
-			return jsonResponse({ error: 'raw_text is required and cannot be empty' }, 400);
+		if (!body || typeof body !== 'object' || Array.isArray(body)) {
+			return respond({ error: 'Request body must be an object' }, 400);
+		}
+
+		// Strict field validation: reject ownership injection (user_id, userId, owner_id, etc.) or unknown fields
+		const unknownKeys = findUnknownKeys(body, new Set(['raw_text', 'original_filename']));
+		if (unknownKeys.length > 0) {
+			return respond(
+				{ error: `Prohibited or unknown field(s) in request: ${unknownKeys.join(', ')}` },
+				400
+			);
+		}
+
+		if (typeof body.raw_text !== 'string' || body.raw_text.trim() === '') {
+			return respond({ error: 'raw_text is required and cannot be empty' }, 400);
+		}
+
+		if (
+			body.original_filename !== undefined &&
+			body.original_filename !== null &&
+			typeof body.original_filename !== 'string'
+		) {
+			return respond({ error: 'original_filename must be a string or null' }, 400);
 		}
 
 		try {
 			const [newTranscript] = await db
 				.insert(transcripts)
 				.values({
+					userId: auth.context.user.id,
 					rawText: body.raw_text,
 					originalFilename:
 						typeof body.original_filename === 'string'
@@ -292,47 +525,66 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 					status: transcripts.status
 				});
 
-			return jsonResponse(newTranscript, 201);
+			return respond(newTranscript, 201);
 		} catch (error) {
 			console.error('Database error on POST /api/transcripts:', error);
-			return jsonResponse({ error: 'Failed to create transcript' }, 500);
+			return respond({ error: 'Failed to create transcript' }, 500);
 		}
 	}
 
 	// POST /api/transcripts/:id/process
 	const processMatch = pathname.match(/^\/api\/transcripts\/([^/]+)\/process$/);
 	if (req.method === 'POST' && processMatch) {
+		const auth = await requireAuthenticatedMutation(req);
+		if (!auth.success) {
+			return respond({ error: auth.error }, auth.status);
+		}
+
 		const id = Number(processMatch[1]);
 		if (isNaN(id) || !Number.isInteger(id) || id <= 0) {
-			return jsonResponse({ error: 'Invalid transcript ID' }, 400);
+			return respond({ error: 'Invalid transcript ID' }, 400);
+		}
+
+		// Verify ownership BEFORE triggering any AI processing or stale-run recovery
+		const ownership = await checkTranscriptOwnership(id, auth.context.user.id);
+		if (ownership.status !== 'owned') {
+			return respond({ error: 'Transcript not found' }, 404);
 		}
 
 		try {
-			const result = await processTranscript(id);
-			return jsonResponse(result, 200);
+			const result = await transcriptProcessor(id, {
+				ownerUserId: auth.context.user.id
+			});
+			return respond(result, 200);
 		} catch (error: any) {
 			if (error?.statusCode === 404 || error?.message?.includes('not found')) {
-				return jsonResponse({ error: error.message }, 404);
+				return respond({ error: 'Transcript not found' }, 404);
 			}
 			if (error?.statusCode === 409 || error?.message?.includes('currently being processed')) {
-				return jsonResponse({ error: error.message }, 409);
+				return respond({ error: error.message }, 409);
 			}
 			console.error(`Error processing transcript ${id}:`, error);
-			return jsonResponse({ error: error?.message || 'Processing failed' }, 500);
+			return respond({ error: error?.message || 'Processing failed' }, 500);
 		}
 	}
 
 	// GET /api/transcripts/:id
 	const transcriptMatch = pathname.match(/^\/api\/transcripts\/([^/]+)$/);
 	if (req.method === 'GET' && transcriptMatch) {
+		const auth = await requireAuth(req);
+		if (!auth.success) {
+			return respond({ error: auth.error }, auth.status);
+		}
+
 		const id = Number(transcriptMatch[1]);
 		if (isNaN(id) || !Number.isInteger(id) || id <= 0) {
-			return jsonResponse({ error: 'Invalid transcript ID' }, 400);
+			return respond({ error: 'Invalid transcript ID' }, 400);
 		}
 
 		try {
+			// Single owner-scoped query: non-existent and foreign-owned both return 404
 			const transcript = await db.query.transcripts.findFirst({
-				where: eq(transcripts.id, id),
+				where: and(eq(transcripts.id, id), eq(transcripts.userId, auth.context.user.id)),
 				with: {
 					userStories: {
 						with: {
@@ -355,7 +607,7 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 			});
 
 			if (!transcript) {
-				return jsonResponse({ error: 'Transcript not found' }, 404);
+				return respond({ error: 'Transcript not found' }, 404);
 			}
 
 			// Compute lifetime token usage & cost across all historical runs
@@ -405,7 +657,7 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 				latestCostUsd = null;
 			}
 
-			return jsonResponse(
+			return respond(
 				{
 					...transcript,
 					usage_summary: {
@@ -433,33 +685,50 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 			);
 		} catch (error) {
 			console.error(`Database error on GET /api/transcripts/${id}:`, error);
-			return jsonResponse({ error: 'Failed to fetch transcript' }, 500);
+			return respond({ error: 'Failed to fetch transcript' }, 500);
 		}
 	}
 
 	// PATCH /api/user-stories/:id/status
 	const storyStatusMatch = pathname.match(/^\/api\/user-stories\/([^/]+)\/status$/);
 	if (req.method === 'PATCH' && storyStatusMatch) {
+		const auth = await requireAuthenticatedMutation(req);
+		if (!auth.success) {
+			return respond({ error: auth.error }, auth.status);
+		}
+
 		const id = Number(storyStatusMatch[1]);
 		if (isNaN(id) || !Number.isInteger(id) || id <= 0) {
-			return jsonResponse({ error: 'Invalid user story ID' }, 400);
+			return respond({ error: 'Invalid user story ID' }, 400);
 		}
 
-		let body: { status?: unknown };
+		let body: Record<string, unknown>;
 		try {
-			body = (await req.json()) as { status?: unknown };
+			body = (await req.json()) as Record<string, unknown>;
 		} catch {
-			return jsonResponse({ error: 'Invalid JSON body' }, 400);
+			return respond({ error: 'Invalid JSON body' }, 400);
 		}
 
-		if (!body || typeof body.status !== 'string' || body.status.trim() === '') {
-			return jsonResponse({ error: 'status is required and must be a string' }, 400);
+		if (!body || typeof body !== 'object' || Array.isArray(body)) {
+			return respond({ error: 'Request body must be an object' }, 400);
+		}
+
+		const unknownKeys = findUnknownKeys(body, new Set(['status']));
+		if (unknownKeys.length > 0) {
+			return respond(
+				{ error: `Prohibited or unknown field(s) in request: ${unknownKeys.join(', ')}` },
+				400
+			);
+		}
+
+		if (typeof body.status !== 'string' || body.status.trim() === '') {
+			return respond({ error: 'status is required and must be a string' }, 400);
 		}
 
 		const targetStatus = body.status.trim().toLowerCase();
 		const validStatuses: string[] = userStoryStatusEnum.enumValues;
 		if (!validStatuses.includes(targetStatus)) {
-			return jsonResponse(
+			return respond(
 				{
 					error: `Invalid status: '${body.status}'. Valid statuses are: ${validStatuses.join(', ')}`
 				},
@@ -468,62 +737,88 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 		}
 
 		try {
-			const [existingStory] = await db
-				.select()
-				.from(userStories)
-				.where(eq(userStories.id, id));
+			// Atomic relational ownership check + status transition in one transaction (no TOCTOU)
+			const txResult = await db.transaction(async (tx) => {
+				const rows = await tx
+					.select({ story: userStories })
+					.from(userStories)
+					.innerJoin(transcripts, eq(userStories.transcriptId, transcripts.id))
+					.where(and(eq(userStories.id, id), eq(transcripts.userId, auth.context.user.id)))
+					.for('update');
 
-			if (!existingStory) {
-				return jsonResponse({ error: 'User story not found' }, 404);
-			}
+				const existingStory = rows[0]?.story;
+				if (!existingStory) {
+					return { kind: 'not_found' as const };
+				}
 
-			if (existingStory.status === targetStatus) {
-				return jsonResponse(existingStory, 200);
-			}
+				if (existingStory.status === targetStatus) {
+					return { kind: 'ok' as const, story: existingStory };
+				}
 
-			const allowedTransitions = VALID_STATUS_TRANSITIONS[existingStory.status || 'draft'] || [];
-			if (!allowedTransitions.includes(targetStatus)) {
-				return jsonResponse(
-					{
+				const allowedTransitions = VALID_STATUS_TRANSITIONS[existingStory.status || 'draft'] || [];
+				if (!allowedTransitions.includes(targetStatus)) {
+					return {
+						kind: 'invalid_transition' as const,
 						error: `Invalid status transition from '${existingStory.status}' to '${targetStatus}'. Allowed transitions: ${allowedTransitions.join(', ') || 'none'}`
-					},
-					400
-				);
+					};
+				}
+
+				const [updatedStory] = await tx
+					.update(userStories)
+					.set({
+						status: targetStatus as (typeof userStoryStatusEnum.enumValues)[number],
+						updatedAt: new Date()
+					})
+					.where(eq(userStories.id, existingStory.id))
+					.returning();
+
+				return { kind: 'ok' as const, story: updatedStory };
+			});
+
+			if (txResult.kind === 'not_found') {
+				return respond({ error: 'User story not found' }, 404);
+			}
+			if (txResult.kind === 'invalid_transition') {
+				return respond({ error: txResult.error }, 400);
 			}
 
-			const [updatedStory] = await db
-				.update(userStories)
-				.set({
-					status: targetStatus as (typeof userStoryStatusEnum.enumValues)[number],
-					updatedAt: new Date()
-				})
-				.where(eq(userStories.id, id))
-				.returning();
-
-			return jsonResponse(updatedStory, 200);
+			return respond(txResult.story, 200);
 		} catch (error) {
 			console.error(`Database error on PATCH /api/user-stories/${id}/status:`, error);
-			return jsonResponse({ error: 'Failed to update user story status' }, 500);
+			return respond({ error: 'Failed to update user story status' }, 500);
 		}
 	}
 
 	// PATCH /api/user-stories/:id
 	const storyUpdateMatch = pathname.match(/^\/api\/user-stories\/([^/]+)$/);
 	if (req.method === 'PATCH' && storyUpdateMatch) {
-		const id = Number(storyUpdateMatch[1]);
-		if (isNaN(id) || !Number.isInteger(id) || id <= 0) {
-			return jsonResponse({ error: 'Invalid user story ID' }, 400);
+		const auth = await requireAuthenticatedMutation(req);
+		if (!auth.success) {
+			return respond({ error: auth.error }, auth.status);
 		}
 
-		let body: { role?: unknown; feature?: unknown; benefit?: unknown };
+		const id = Number(storyUpdateMatch[1]);
+		if (isNaN(id) || !Number.isInteger(id) || id <= 0) {
+			return respond({ error: 'Invalid user story ID' }, 400);
+		}
+
+		let body: Record<string, unknown>;
 		try {
-			body = (await req.json()) as { role?: unknown; feature?: unknown; benefit?: unknown };
+			body = (await req.json()) as Record<string, unknown>;
 		} catch {
-			return jsonResponse({ error: 'Invalid JSON body' }, 400);
+			return respond({ error: 'Invalid JSON body' }, 400);
 		}
 
 		if (!body || typeof body !== 'object' || Array.isArray(body)) {
-			return jsonResponse({ error: 'Request body must be an object' }, 400);
+			return respond({ error: 'Request body must be an object' }, 400);
+		}
+
+		const unknownKeys = findUnknownKeys(body, new Set(['role', 'feature', 'benefit']));
+		if (unknownKeys.length > 0) {
+			return respond(
+				{ error: `Prohibited or unknown field(s) in request: ${unknownKeys.join(', ')}` },
+				400
+			);
 		}
 
 		const hasRole = 'role' in body;
@@ -531,7 +826,7 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 		const hasBenefit = 'benefit' in body;
 
 		if (!hasRole && !hasFeature && !hasBenefit) {
-			return jsonResponse(
+			return respond(
 				{ error: 'At least one field (role, feature, benefit) must be provided for update' },
 				400
 			);
@@ -549,70 +844,100 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 
 		if (hasRole) {
 			if (typeof body.role !== 'string' || body.role.trim() === '') {
-				return jsonResponse({ error: 'role must be a non-empty string' }, 400);
+				return respond({ error: 'role must be a non-empty string' }, 400);
 			}
 			updateData.role = body.role.trim();
 		}
 
 		if (hasFeature) {
 			if (typeof body.feature !== 'string' || body.feature.trim() === '') {
-				return jsonResponse({ error: 'feature must be a non-empty string' }, 400);
+				return respond({ error: 'feature must be a non-empty string' }, 400);
 			}
 			updateData.feature = body.feature.trim();
 		}
 
 		if (hasBenefit) {
 			if (typeof body.benefit !== 'string' || body.benefit.trim() === '') {
-				return jsonResponse({ error: 'benefit must be a non-empty string' }, 400);
+				return respond({ error: 'benefit must be a non-empty string' }, 400);
 			}
 			updateData.benefit = body.benefit.trim();
 		}
 
 		try {
-			const [existingStory] = await db
-				.select()
-				.from(userStories)
-				.where(eq(userStories.id, id));
+			// Atomic relational ownership check + update in one transaction (no TOCTOU)
+			const updatedStory = await db.transaction(async (tx) => {
+				const rows = await tx
+					.select({ story: userStories })
+					.from(userStories)
+					.innerJoin(transcripts, eq(userStories.transcriptId, transcripts.id))
+					.where(and(eq(userStories.id, id), eq(transcripts.userId, auth.context.user.id)))
+					.for('update');
 
-			if (!existingStory) {
-				return jsonResponse({ error: 'User story not found' }, 404);
+				const existingStory = rows[0]?.story;
+				if (!existingStory) {
+					return null;
+				}
+
+				const scopedUpdate = { ...updateData };
+				// If current story is 'draft', editing content automatically flags it as 'edited'
+				if (existingStory.status === 'draft') {
+					scopedUpdate.status = 'edited';
+				}
+
+				const [updated] = await tx
+					.update(userStories)
+					.set(scopedUpdate)
+					.where(eq(userStories.id, existingStory.id))
+					.returning();
+
+				return updated;
+			});
+
+			if (!updatedStory) {
+				return respond({ error: 'User story not found' }, 404);
 			}
 
-			// If current story is 'draft', editing content automatically flags it as 'edited'
-			if (existingStory.status === 'draft') {
-				updateData.status = 'edited';
-			}
-
-			const [updatedStory] = await db
-				.update(userStories)
-				.set(updateData)
-				.where(eq(userStories.id, id))
-				.returning();
-
-			return jsonResponse(updatedStory, 200);
+			return respond(updatedStory, 200);
 		} catch (error) {
 			console.error(`Database error on PATCH /api/user-stories/${id}:`, error);
-			return jsonResponse({ error: 'Failed to update user story' }, 500);
+			return respond({ error: 'Failed to update user story' }, 500);
 		}
 	}
 
 	// PUT /api/user-stories/:id/acceptance-criteria
 	const criteriaUpdateMatch = pathname.match(/^\/api\/user-stories\/([^/]+)\/acceptance-criteria$/);
 	if (req.method === 'PUT' && criteriaUpdateMatch) {
+		const auth = await requireAuthenticatedMutation(req);
+		if (!auth.success) {
+			return respond({ error: auth.error }, auth.status);
+		}
+
 		const id = Number(criteriaUpdateMatch[1]);
 		if (isNaN(id) || !Number.isInteger(id) || id <= 0) {
-			return jsonResponse({ error: 'Invalid user story ID' }, 400);
+			return respond({ error: 'Invalid user story ID' }, 400);
 		}
 
-		let body: { acceptance_criteria?: unknown };
+		let body: Record<string, unknown>;
 		try {
-			body = (await req.json()) as { acceptance_criteria?: unknown };
+			body = (await req.json()) as Record<string, unknown>;
 		} catch {
-			return jsonResponse({ error: 'Invalid JSON body' }, 400);
+			return respond({ error: 'Invalid JSON body' }, 400);
 		}
 
-		if (!body || !Array.isArray(body.acceptance_criteria)) {
-			return jsonResponse(
+		if (!body || typeof body !== 'object' || Array.isArray(body)) {
+			return respond({ error: 'Request body must be an object' }, 400);
+		}
+
+		const unknownBodyKeys = findUnknownKeys(body, new Set(['acceptance_criteria']));
+		if (unknownBodyKeys.length > 0) {
+			return respond(
+				{ error: `Prohibited or unknown field(s) in request: ${unknownBodyKeys.join(', ')}` },
+				400
+			);
+		}
+
+		if (!Array.isArray(body.acceptance_criteria)) {
+			return respond(
 				{ error: 'acceptance_criteria must be an array of criteria items' },
 				400
 			);
@@ -620,11 +945,21 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 
 		const rawCriteria = body.acceptance_criteria;
 		if (rawCriteria.length === 0) {
-			return jsonResponse(
+			return respond(
 				{ error: 'acceptance_criteria array cannot be empty (minimum 1 criteria required)' },
 				400
 			);
 		}
+
+		const allowedCriteriaKeys = new Set([
+			'given',
+			'given_text',
+			'when',
+			'when_text',
+			'then',
+			'then_text',
+			'sort_order'
+		]);
 
 		const validatedCriteria: Array<{
 			givenText: string;
@@ -638,8 +973,18 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 			const itemIndex = i + 1;
 
 			if (!item || typeof item !== 'object' || Array.isArray(item)) {
-				return jsonResponse(
+				return respond(
 					{ error: `acceptance_criteria item at index ${itemIndex} must be an object` },
+					400
+				);
+			}
+
+			const unknownItemKeys = findUnknownKeys(item as Record<string, unknown>, allowedCriteriaKeys);
+			if (unknownItemKeys.length > 0) {
+				return respond(
+					{
+						error: `Prohibited or unknown field(s) in acceptance_criteria item ${itemIndex}: ${unknownItemKeys.join(', ')}`
+					},
 					400
 				);
 			}
@@ -650,21 +995,21 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 			const explicitSortOrder = (item as any).sort_order;
 
 			if (typeof given !== 'string' || given.trim() === '') {
-				return jsonResponse(
+				return respond(
 					{ error: `Item ${itemIndex}: 'given' (or 'given_text') is required and cannot be empty` },
 					400
 				);
 			}
 
 			if (typeof when !== 'string' || when.trim() === '') {
-				return jsonResponse(
+				return respond(
 					{ error: `Item ${itemIndex}: 'when' (or 'when_text') is required and cannot be empty` },
 					400
 				);
 			}
 
 			if (typeof then !== 'string' || then.trim() === '') {
-				return jsonResponse(
+				return respond(
 					{ error: `Item ${itemIndex}: 'then' (or 'then_text') is required and cannot be empty` },
 					400
 				);
@@ -687,26 +1032,29 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 		}
 
 		try {
-			const [existingStory] = await db
-				.select()
-				.from(userStories)
-				.where(eq(userStories.id, id));
-
-			if (!existingStory) {
-				return jsonResponse({ error: 'User story not found' }, 404);
-			}
-
-			// Atomic replacement within db.transaction
+			// Atomic relational ownership check + replacement within db.transaction (no TOCTOU)
 			const insertedCriteria = await db.transaction(async (tx) => {
+				const rows = await tx
+					.select({ story: userStories })
+					.from(userStories)
+					.innerJoin(transcripts, eq(userStories.transcriptId, transcripts.id))
+					.where(and(eq(userStories.id, id), eq(transcripts.userId, auth.context.user.id)))
+					.for('update');
+
+				const existingStory = rows[0]?.story;
+				if (!existingStory) {
+					return null;
+				}
+
 				await tx
 					.delete(acceptanceCriteria)
-					.where(eq(acceptanceCriteria.userStoryId, id));
+					.where(eq(acceptanceCriteria.userStoryId, existingStory.id));
 
 				const inserted = await tx
 					.insert(acceptanceCriteria)
 					.values(
 						validatedCriteria.map((c) => ({
-							userStoryId: id,
+							userStoryId: existingStory.id,
 							givenText: c.givenText,
 							whenText: c.whenText,
 							thenText: c.thenText,
@@ -726,12 +1074,16 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 				await tx
 					.update(userStories)
 					.set(storyUpdate)
-					.where(eq(userStories.id, id));
+					.where(eq(userStories.id, existingStory.id));
 
 				return inserted;
 			});
 
-			return jsonResponse(
+			if (!insertedCriteria) {
+				return respond({ error: 'User story not found' }, 404);
+			}
+
+			return respond(
 				{
 					user_story_id: id,
 					acceptance_criteria: insertedCriteria.sort(
@@ -742,18 +1094,20 @@ export async function handleRequest(req: Request, options: RequestContextOptions
 			);
 		} catch (error) {
 			console.error(`Database error on PUT /api/user-stories/${id}/acceptance-criteria:`, error);
-			return jsonResponse({ error: 'Failed to update acceptance criteria' }, 500);
+			return respond({ error: 'Failed to update acceptance criteria' }, 500);
 		}
 	}
 
-	return jsonResponse({ error: 'Not Found' }, 404);
+	return respond({ error: 'Not Found' }, 404);
 }
 
 // Start Bun server only if this file is executed directly (not imported by test runner)
 if (import.meta.main) {
+	// Fail fast at startup if CSRF_MASTER_KEY is missing or malformed
+	getCsrfMasterKey();
 	Bun.serve({
 		port,
-		fetch: handleRequest
+		fetch: (req) => handleRequest(req)
 	});
 	console.log(`Server running at http://localhost:${port}`);
 }

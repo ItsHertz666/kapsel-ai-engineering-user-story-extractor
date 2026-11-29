@@ -52,7 +52,7 @@ export const sessions = pgTable(
 			.notNull()
 			.references(() => users.id, { onDelete: 'restrict' }),
 		sessionTokenHash: char('session_token_hash', { length: 64 }).notNull(),
-		csrfTokenHash: char('csrf_token_hash', { length: 64 }),
+		csrfTokenHash: char('csrf_token_hash', { length: 64 }).notNull(),
 		createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 		expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
 		lastActivityAt: timestamp('last_activity_at', { withTimezone: true }).defaultNow().notNull()

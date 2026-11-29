@@ -1,13 +1,18 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
 import { db } from '../src/db';
-import { transcripts, userStories, acceptanceCriteria, users } from '../src/db/schema';
+import { transcripts, userStories, acceptanceCriteria, users, sessions } from '../src/db/schema';
 import { handleRequest } from '../src/index';
+import { createSession } from '../src/services/auth';
+import { buildSessionCookie } from '../src/utils/auth';
 import { eq } from 'drizzle-orm';
 
 describe('HITL Story Management API', () => {
 	let testTranscriptId: number;
 	let testStoryId: number;
 	let testUserId: string;
+	let authCookie: string;
+	let csrfToken: string;
+	const ALLOWED_ORIGIN = 'http://localhost:5173';
 
 	beforeAll(async () => {
 		// Ensure a test user exists for foreign key constraint
@@ -21,6 +26,10 @@ describe('HITL Story Management API', () => {
 			})
 			.returning({ id: users.id });
 		testUserId = u.id;
+
+		const session = await createSession(testUserId);
+		authCookie = buildSessionCookie(session.rawToken);
+		csrfToken = session.rawCsrfToken;
 
 		// Create a test transcript linked to testUserId
 		const [t] = await db
@@ -65,6 +74,7 @@ describe('HITL Story Management API', () => {
 			await db.delete(transcripts).where(eq(transcripts.id, testTranscriptId));
 		}
 		if (testUserId) {
+			await db.delete(sessions).where(eq(sessions.userId, testUserId));
 			await db.delete(users).where(eq(users.id, testUserId));
 		}
 	});
@@ -73,7 +83,7 @@ describe('HITL Story Management API', () => {
 		it('should update role, feature, and benefit, transitioning draft to edited', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({
 					role: 'Dokter Spesialis',
 					feature: 'Melihat riwayat alergi pasien',
@@ -95,7 +105,7 @@ describe('HITL Story Management API', () => {
 		it('should allow partial update of only one field', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({
 					feature: 'Melihat riwayat tindakan dan alergi pasien'
 				})
@@ -112,7 +122,7 @@ describe('HITL Story Management API', () => {
 		it('should return 400 when no updatable fields are provided', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({})
 			});
 
@@ -125,7 +135,7 @@ describe('HITL Story Management API', () => {
 		it('should return 400 when field is an empty string', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({ role: '   ' })
 			});
 
@@ -138,7 +148,7 @@ describe('HITL Story Management API', () => {
 		it('should return 404 for nonexistent story ID', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/99999999`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({ role: 'Admin' })
 			});
 
@@ -149,7 +159,7 @@ describe('HITL Story Management API', () => {
 		it('should return 400 for invalid non-integer story ID', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/invalid-id`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({ role: 'Admin' })
 			});
 
@@ -162,7 +172,7 @@ describe('HITL Story Management API', () => {
 		it('should transition edited story to approved', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}/status`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({ status: 'approved' })
 			});
 
@@ -177,7 +187,7 @@ describe('HITL Story Management API', () => {
 		it('should allow transition from approved to rejected', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}/status`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({ status: 'rejected' })
 			});
 
@@ -191,7 +201,7 @@ describe('HITL Story Management API', () => {
 		it('should return 400 for an unknown enum status', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}/status`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({ status: 'in_progress' })
 			});
 
@@ -204,7 +214,7 @@ describe('HITL Story Management API', () => {
 		it('should return 404 for nonexistent story ID on status update', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/99999999/status`, {
 				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({ status: 'approved' })
 			});
 
@@ -232,7 +242,7 @@ describe('HITL Story Management API', () => {
 
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}/acceptance-criteria`, {
 				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({ acceptance_criteria: newCriteria })
 			});
 
@@ -259,7 +269,7 @@ describe('HITL Story Management API', () => {
 		it('should return 400 when acceptance_criteria is empty array', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}/acceptance-criteria`, {
 				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({ acceptance_criteria: [] })
 			});
 
@@ -272,7 +282,7 @@ describe('HITL Story Management API', () => {
 		it('should return 400 when a criteria item is missing required fields', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/${testStoryId}/acceptance-criteria`, {
 				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({
 					acceptance_criteria: [
 						{
@@ -293,7 +303,7 @@ describe('HITL Story Management API', () => {
 		it('should return 404 for nonexistent story ID when updating AC', async () => {
 			const req = new Request(`http://localhost:3000/api/user-stories/99999999/acceptance-criteria`, {
 				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN, Cookie: authCookie, 'X-CSRF-Token': csrfToken },
 				body: JSON.stringify({
 					acceptance_criteria: [
 						{

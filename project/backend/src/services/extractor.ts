@@ -418,21 +418,32 @@ export interface ProcessTranscriptResult {
 	estimated_cost_usd: number | null;
 }
 
-export async function processTranscript(transcriptId: number): Promise<ProcessTranscriptResult> {
+export interface ProcessTranscriptOptions {
+	ownerUserId?: string;
+}
+
+export async function processTranscript(
+	transcriptId: number,
+	options: ProcessTranscriptOptions = {}
+): Promise<ProcessTranscriptResult> {
 	// First: Run recovery for stale runs before proceeding
 	await recoverStaleRuns();
 
-	// Step 1: Short DB transaction to lock transcript row, check concurrency, allocate run_number, and insert new run
+	// Step 1: Short DB transaction to lock transcript row, verify ownership (when scoped), check concurrency, allocate run_number, and insert new run
 	const newRun = await db.transaction(async (tx) => {
-		// Row-level lock on transcript
+		// Row-level lock on transcript (scoped to ownerUserId when provided to eliminate TOCTOU)
+		const transcriptWhere = options.ownerUserId
+			? and(eq(transcripts.id, transcriptId), eq(transcripts.userId, options.ownerUserId))
+			: eq(transcripts.id, transcriptId);
+
 		const [lockedTranscript] = await tx
 			.select()
 			.from(transcripts)
-			.where(eq(transcripts.id, transcriptId))
+			.where(transcriptWhere)
 			.for('update');
 
 		if (!lockedTranscript) {
-			const err = new Error(`Transcript with ID ${transcriptId} not found`);
+			const err = new Error('Transcript not found');
 			(err as any).statusCode = 404;
 			throw err;
 		}

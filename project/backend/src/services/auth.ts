@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { eq, and, gt } from 'drizzle-orm';
 import { db } from '../db';
 import { users, sessions } from '../db/schema';
@@ -6,6 +7,7 @@ import {
 	sha256Hex,
 	SESSION_TTL_SECONDS
 } from '../utils/auth';
+import { deriveRawCsrfToken, hashCsrfToken } from '../utils/csrf';
 
 export interface AuthenticatedUser {
 	id: string;
@@ -18,28 +20,34 @@ export interface AuthenticatedUser {
 
 export interface SessionContext {
 	sessionId: string;
+	sessionTokenHash: string;
+	csrfTokenHash: string | null;
 	user: AuthenticatedUser;
 }
 
 /**
- * Create a new session for a user.
- * Returns the raw token (to be sent via HttpOnly cookie) and the created session ID.
+ * Create a new session for a user with a deterministically derived session-bound CSRF token hash.
+ * Returns the raw session token (for HttpOnly cookie), session ID, expiry, and raw CSRF token.
  */
 export async function createSession(
 	userId: string,
 	ttlSeconds = SESSION_TTL_SECONDS
-): Promise<{ rawToken: string; sessionId: string; expiresAt: Date }> {
+): Promise<{ rawToken: string; sessionId: string; expiresAt: Date; rawCsrfToken: string }> {
+	const sessionId = randomUUID();
 	const rawToken = generateRawSessionToken();
 	const sessionTokenHash = sha256Hex(rawToken);
+	const rawCsrfToken = deriveRawCsrfToken(sessionId, sessionTokenHash);
+	const csrfTokenHash = hashCsrfToken(rawCsrfToken);
 	const now = new Date();
 	const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
 
 	const [created] = await db
 		.insert(sessions)
 		.values({
+			id: sessionId,
 			userId,
 			sessionTokenHash,
-			csrfTokenHash: null, // Populated deterministically in Phase 5
+			csrfTokenHash,
 			createdAt: now,
 			expiresAt,
 			lastActivityAt: now
@@ -49,7 +57,49 @@ export async function createSession(
 	return {
 		rawToken,
 		sessionId: created.id,
-		expiresAt: created.expiresAt
+		expiresAt: created.expiresAt,
+		rawCsrfToken
+	};
+}
+
+/**
+ * Atomically rotate a session's token hash and bound CSRF token hash.
+ * Immediately invalidates the previous session token and previous CSRF token.
+ */
+export async function rotateSession(
+	sessionId: string,
+	ttlSeconds = SESSION_TTL_SECONDS
+): Promise<{ rawToken: string; sessionId: string; expiresAt: Date; rawCsrfToken: string } | null> {
+	const rawToken = generateRawSessionToken();
+	const newSessionTokenHash = sha256Hex(rawToken);
+	const newRawCsrfToken = deriveRawCsrfToken(sessionId, newSessionTokenHash);
+	const newCsrfTokenHash = hashCsrfToken(newRawCsrfToken);
+	const now = new Date();
+	const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+
+	const updated = await db.transaction(async (tx) => {
+		return await tx
+			.update(sessions)
+			.set({
+				sessionTokenHash: newSessionTokenHash,
+				csrfTokenHash: newCsrfTokenHash,
+				expiresAt,
+				lastActivityAt: now
+			})
+			.where(and(eq(sessions.id, sessionId), gt(sessions.expiresAt, now)))
+			.returning({ id: sessions.id, expiresAt: sessions.expiresAt });
+	});
+
+	const rotatedRow = updated[0];
+	if (!rotatedRow) {
+		return null;
+	}
+
+	return {
+		rawToken,
+		sessionId: rotatedRow.id,
+		expiresAt: rotatedRow.expiresAt,
+		rawCsrfToken: newRawCsrfToken
 	};
 }
 
@@ -68,6 +118,8 @@ export async function validateSession(rawToken: string): Promise<SessionContext 
 	const matchingSessions = await db
 		.select({
 			sessionId: sessions.id,
+			sessionTokenHash: sessions.sessionTokenHash,
+			csrfTokenHash: sessions.csrfTokenHash,
 			userId: sessions.userId,
 			expiresAt: sessions.expiresAt,
 			user: {
@@ -111,6 +163,8 @@ export async function validateSession(rawToken: string): Promise<SessionContext 
 
 	return {
 		sessionId: found.sessionId,
+		sessionTokenHash: found.sessionTokenHash,
+		csrfTokenHash: found.csrfTokenHash,
 		user: {
 			id: found.user.id,
 			email: found.user.email,
