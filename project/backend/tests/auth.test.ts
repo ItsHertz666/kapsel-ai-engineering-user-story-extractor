@@ -392,7 +392,7 @@ describe('Phase 2 — Authentication Core', () => {
 				})
 				.returning({ id: users.id });
 
-			const { rawToken } = await createSession(u.id);
+			const { rawToken, rawCsrfToken } = await createSession(u.id);
 			const tokenHash = sha256Hex(rawToken);
 
 			// Verify session exists in DB before logout
@@ -402,7 +402,9 @@ describe('Phase 2 — Authentication Core', () => {
 			const req = new Request('http://localhost:3000/api/auth/logout', {
 				method: 'POST',
 				headers: {
-					Cookie: buildSessionCookie(rawToken)
+					Origin: ALLOWED_ORIGIN,
+					Cookie: buildSessionCookie(rawToken),
+					'X-CSRF-Token': rawCsrfToken
 				}
 			});
 
@@ -436,7 +438,11 @@ describe('Phase 2 — Authentication Core', () => {
 			// Logout s1
 			const req = new Request('http://localhost:3000/api/auth/logout', {
 				method: 'POST',
-				headers: { Cookie: buildSessionCookie(s1.rawToken) }
+				headers: {
+					Origin: ALLOWED_ORIGIN,
+					Cookie: buildSessionCookie(s1.rawToken),
+					'X-CSRF-Token': s1.rawCsrfToken
+				}
 			});
 			await handleRequest(req);
 

@@ -36,6 +36,13 @@
       "when": 1794140261329,
       "tag": "0004_cloudy_lightspeed",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795972243152,
+      "tag": "0005_clever_firelord",
+      "breakpoints": true
     }
   ]
 }
